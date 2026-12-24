@@ -1,0 +1,393 @@
+-- ========================================
+--
+--         BBL HEAVY OPTIMIZATION
+--
+-- ========================================
+
+-- Heavy VFX removal + FPS boost (LocalScript)
+-- Place in: StarterPlayer > StarterPlayerScripts
+
+local Lighting = game:GetService("Lighting")
+local Players = game:GetService("Players")
+
+-- SETTINGS
+local REMOVE_TEXTURES = true -- hides decals/textures (includes faces and signs made with decals)
+local FLATTEN_MATERIALS = true
+local EFFECT_FOLDERS = { -- everything inside objects with these names is hidden (not case sensitive)
+	effects = true, effect = true, vfx = true, fx = true,
+	visuals = true, particles = true, debris = true,
+}
+
+local TOGGLEABLE = {
+	"ParticleEmitter", "Trail", "Beam", "Smoke", "Fire", "Sparkles",
+	"PostEffect", "Highlight", "Light", "Clouds",
+}
+
+local handled = setmetatable({}, { __mode = "k" })
+
+-- everything needed for undo
+local active = true
+local originals = setmetatable({}, { __mode = "k" }) -- object -> {property = old value}
+local removed = {} -- {object, old parent}
+local connections = {}
+
+local allParts = setmetatable({}, { __mode = "k" }) -- for render distance
+local hidden = setmetatable({}, { __mode = "k" }) -- parts hidden for being far away
+
+local function connect(signal, callback)
+	table.insert(connections, signal:Connect(callback))
+end
+
+local function set(obj, property, value)
+	originals[obj] = originals[obj] or {}
+	if originals[obj][property] == nil then
+		originals[obj][property] = obj[property]
+	end
+	obj[property] = value
+end
+
+-- set a property and keep it that way, even if the game changes it back
+local function lock(obj, property, value)
+	set(obj, property, value)
+	connect(obj:GetPropertyChangedSignal(property), function()
+		if active and obj[property] ~= value then
+			obj[property] = value
+		end
+	end)
+end
+
+local function remove(obj)
+	task.defer(function()
+		if active and obj.Parent then
+			table.insert(removed, { obj, obj.Parent })
+			obj.Parent = nil
+		end
+	end)
+end
+
+local function inEffectFolder(obj)
+	local current = obj
+	while current and current ~= workspace and current ~= game do
+		if EFFECT_FOLDERS[string.lower(current.Name)] then
+			return true
+		end
+		current = current.Parent
+	end
+	return false
+end
+
+local function isCharacterPart(obj)
+	local model = obj:FindFirstAncestorOfClass("Model")
+	return model ~= nil and model:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local function optimize(obj)
+	if not active or handled[obj] then
+		return
+	end
+	handled[obj] = true
+
+	for _, className in TOGGLEABLE do
+		if obj:IsA(className) then
+			lock(obj, "Enabled", false)
+			if obj:IsA("ParticleEmitter") then
+				lock(obj, "Transparency", NumberSequence.new(1)) -- blocks :Emit()
+			end
+			return
+		end
+	end
+
+	if obj:IsA("Animator") then -- freezes other avatars and NPCs, not yours
+		local model = obj:FindFirstAncestorOfClass("Model")
+		if model and Players:GetPlayerFromCharacter(model) == Players.LocalPlayer then
+			return
+		end
+		connect(obj.AnimationPlayed, function(track)
+			task.defer(track.Stop, track, 0)
+		end)
+		for _, track in obj:GetPlayingAnimationTracks() do
+			track:Stop(0)
+		end
+	elseif obj:IsA("SpecialMesh") then
+		lock(obj, "TextureId", "")
+	elseif obj:IsA("Shirt") then
+		lock(obj, "ShirtTemplate", "")
+	elseif obj:IsA("Pants") then
+		lock(obj, "PantsTemplate", "")
+	elseif obj:IsA("ShirtGraphic") then
+		lock(obj, "Graphic", "")
+	elseif obj:IsA("Sky") or obj:IsA("Atmosphere") then
+		remove(obj) -- replaced by the gray sky
+	elseif obj:IsA("Explosion") then
+		set(obj, "Visible", false)
+	elseif obj:IsA("Decal") then -- also covers Texture
+		if REMOVE_TEXTURES or inEffectFolder(obj) then
+			lock(obj, "Transparency", 1)
+		end
+	elseif obj:IsA("SurfaceAppearance") then
+		if REMOVE_TEXTURES then
+			remove(obj)
+		end
+	elseif obj:IsA("BasePart") and not obj:IsA("Terrain") then
+		set(obj, "CastShadow", false)
+		allParts[obj] = true
+		if obj:IsA("MeshPart") then
+			lock(obj, "TextureID", "")
+		end
+		set(obj, "MaterialVariant", "")
+		if inEffectFolder(obj) and not isCharacterPart(obj) then
+			lock(obj, "LocalTransparencyModifier", 1) -- invisible only for you
+		elseif FLATTEN_MATERIALS then
+			set(obj, "Reflectance", 0)
+			if obj.Material ~= Enum.Material.ForceField then
+				set(obj, "Material", Enum.Material.SmoothPlastic)
+			else
+				set(obj, "LocalTransparencyModifier", 1)
+			end
+		end
+	end
+end
+
+-- global settings
+lock(Lighting, "GlobalShadows", false)
+lock(Lighting, "EnvironmentDiffuseScale", 0)
+lock(Lighting, "EnvironmentSpecularScale", 0)
+lock(Lighting, "FogEnd", 1e6)
+
+-- gray sky
+local GRAY = Color3.fromRGB(140, 140, 140)
+
+local sky = Instance.new("Sky")
+sky.CelestialBodiesShown = false
+sky.StarCount = 0
+
+local haze = Instance.new("Atmosphere")
+haze.Color = GRAY
+haze.Decay = GRAY
+haze.Density = 0.3 -- lower = clearer distance, but less gray sky
+haze.Haze = 10
+haze.Glare = 0
+
+handled[sky], handled[haze] = true, true -- so the script doesn't remove them
+sky.Parent = Lighting
+haze.Parent = Lighting
+
+local terrain = workspace.Terrain
+set(terrain, "WaterWaveSize", 0)
+set(terrain, "WaterWaveSpeed", 0)
+set(terrain, "WaterReflectance", 0)
+
+local function watch(root)
+	connect(root.DescendantAdded, function(obj)
+		task.defer(optimize, obj)
+	end)
+	for i, obj in root:GetDescendants() do
+		optimize(obj)
+		if i % 1000 == 0 then
+			task.wait() -- avoid a long freeze on big maps
+		end
+	end
+end
+
+task.spawn(watch, Lighting)
+task.spawn(watch, workspace)
+
+-- some games put effects under the camera or the player's screen
+local camera = workspace.CurrentCamera
+if camera and not camera:IsDescendantOf(workspace) then
+	task.spawn(watch, camera)
+end
+task.spawn(watch, Players.LocalPlayer:WaitForChild("PlayerGui"))
+
+-- big on-screen title, disappears after 5 seconds
+local gui = Instance.new("ScreenGui")
+gui.ResetOnSpawn = false
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.fromScale(0.8, 0.2)
+title.Position = UDim2.fromScale(0.1, 0.1)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.GothamBlack
+title.Text = "BBL HEAVY OPTIMIZATION"
+title.TextColor3 = Color3.new(1, 1, 1)
+title.TextStrokeTransparency = 0
+title.TextScaled = true
+title.Parent = gui
+
+gui.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+task.delay(5, gui.Destroy, gui)
+
+-- hide other players' shift lock: their body faces the way they move
+local RunService = game:GetService("RunService")
+local joints = setmetatable({}, { __mode = "k" }) -- joint -> original C0 and facing
+
+connect(RunService.PreRender, function()
+	for _, player in Players:GetPlayers() do
+		if player == Players.LocalPlayer then
+			continue
+		end
+
+		local character = player.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if not root then
+			continue
+		end
+
+		-- newer avatars use AnimationConstraint, older ones use Motor6D
+		local lower = character:FindFirstChild("LowerTorso")
+		local joint = (lower and lower:FindFirstChild("Root")) or root:FindFirstChild("RootJoint")
+		if not joint then
+			continue
+		end
+
+		local target, property
+		if joint:IsA("Motor6D") then
+			target, property = joint, "C0"
+		elseif joint:IsA("AnimationConstraint") and joint.Attachment0 then
+			target, property = joint.Attachment0, "CFrame"
+		else
+			continue
+		end
+
+		local data = joints[target]
+		if not data then
+			data = { property = property, original = target[property], facing = root.CFrame.LookVector }
+			joints[target] = data
+		end
+
+		local velocity = root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)
+		if velocity.Magnitude > 2 then
+			data.facing = velocity.Unit
+		end
+
+		local flat = data.facing * Vector3.new(1, 0, 1)
+		if flat.Magnitude > 0.01 then
+			local wanted = CFrame.lookAt(Vector3.zero, flat.Unit)
+			target[property] = root.CFrame.Rotation:Inverse() * wanted * data.original
+		end
+	end
+end)
+
+-- RENDER DISTANCE: hide parts farther than this many studs from you
+local RENDER_DISTANCE = 40
+
+local function distanceTo(part, position)
+	local point = part.CFrame:PointToObjectSpace(position)
+	local half = part.Size / 2
+	return (point - point:Max(-half):Min(half)).Magnitude
+end
+
+task.spawn(function()
+	while active do
+		local character = Players.LocalPlayer.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if root then
+			local count = 0
+			for part in allParts do
+				count += 1
+				if count % 3000 == 0 then
+					task.wait()
+					if not active then
+						return
+					end
+				end
+
+				-- skip your own body and parts already hidden as effects
+				local locked = originals[part] and originals[part].LocalTransparencyModifier ~= nil
+				if not locked and not part:IsDescendantOf(character) then
+					local far = distanceTo(part, root.Position) > RENDER_DISTANCE
+					if far then
+						part.LocalTransparencyModifier = 1
+						hidden[part] = true
+					elseif hidden[part] then
+						part.LocalTransparencyModifier = 0
+						hidden[part] = nil
+					end
+				end
+			end
+		end
+		task.wait(0.25)
+	end
+end)
+
+-- GRASS: swap grass terrain near you for LeafyGrass, which has no blades
+task.spawn(function()
+	while active do
+		local character = Players.LocalPlayer.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if root then
+			local size = Vector3.one * 128
+			local low = root.Position - size
+			local high = root.Position + size
+			local region = Region3.new(low, high):ExpandToGrid(4)
+			terrain:ReplaceMaterial(region, 4, Enum.Material.Grass, Enum.Material.LeafyGrass)
+		end
+		task.wait(2)
+	end
+end)
+
+-- UNDO: fired by UndoVFX
+local undoEvent = Instance.new("BindableEvent")
+undoEvent.Name = "UndoOptimize"
+undoEvent.Parent = Players.LocalPlayer
+
+undoEvent.Event:Connect(function()
+	if not active then
+		return
+	end
+	active = false
+
+	for _, connection in connections do
+		connection:Disconnect()
+	end
+	for part in hidden do
+		part.LocalTransparencyModifier = 0
+	end
+	sky:Destroy()
+	haze:Destroy()
+
+	for obj, properties in originals do
+		for property, value in properties do
+			pcall(function()
+				obj[property] = value
+			end)
+		end
+	end
+	for _, entry in removed do
+		pcall(function()
+			entry[1].Parent = entry[2]
+		end)
+	end
+	for target, data in joints do
+		target[data.property] = data.original
+	end
+end)
+
+-- memory dump every 10 seconds (press F9 in game to read it)
+local Stats = game:GetService("Stats")
+local TAGS = {
+	"LuaHeap", "Instances", "Signals", "PhysicsParts",
+	"GraphicsParts", "GraphicsTexture", "GraphicsParticles", "Gui",
+}
+
+task.spawn(function()
+	while active do
+		local lines = { string.format("=== MEMORY DUMP: %.1f MB total ===", Stats:GetTotalMemoryUsageMb()) }
+		for _, tag in TAGS do
+			local ok, mb = pcall(function()
+				return Stats:GetMemoryUsageMbForTag(Enum.DeveloperMemoryTag[tag])
+			end)
+			if ok then
+				table.insert(lines, string.format("%s: %.1f MB", tag, mb))
+			end
+		end
+		local ok, ping = pcall(function()
+			return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+		end)
+		if ok then
+			table.insert(lines, string.format("Ping: %.0f ms", ping))
+		end
+		print(table.concat(lines, "\n"))
+		task.wait(10)
+	end
+end)
