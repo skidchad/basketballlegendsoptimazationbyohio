@@ -76,6 +76,11 @@ local function inEffectFolder(obj)
 	return false
 end
 
+-- wide parts are probably floors or walls, so never hide them as effects
+local function isBig(part)
+	return part.Size.X >= 16 and part.Size.Z >= 16
+end
+
 local function isCharacterPart(obj)
 	local model = obj:FindFirstAncestorOfClass("Model")
 	return model ~= nil and model:FindFirstChildOfClass("Humanoid") ~= nil
@@ -121,7 +126,9 @@ local function optimize(obj)
 	elseif obj:IsA("Explosion") then
 		set(obj, "Visible", false)
 	elseif obj:IsA("Decal") then -- also covers Texture
-		if REMOVE_TEXTURES or inEffectFolder(obj) then
+		local parent = obj.Parent
+		local onlyLook = parent and parent:IsA("BasePart") and parent.Transparency >= 0.9
+		if inEffectFolder(obj) or (REMOVE_TEXTURES and not onlyLook) then
 			lock(obj, "Transparency", 1)
 		end
 	elseif obj:IsA("SurfaceAppearance") then
@@ -135,7 +142,7 @@ local function optimize(obj)
 			lock(obj, "TextureID", "")
 		end
 		set(obj, "MaterialVariant", "")
-		if inEffectFolder(obj) and not isCharacterPart(obj) then
+		if inEffectFolder(obj) and not isCharacterPart(obj) and not isBig(obj) then
 			lock(obj, "LocalTransparencyModifier", 1) -- invisible only for you
 		elseif FLATTEN_MATERIALS then
 			set(obj, "Reflectance", 0)
@@ -295,7 +302,14 @@ task.spawn(function()
 				-- skip your own body and parts already hidden as effects
 				local locked = originals[part] and originals[part].LocalTransparencyModifier ~= nil
 				if not locked and not part:IsDescendantOf(character) then
-					local far = distanceTo(part, root.Position) > RENDER_DISTANCE
+					-- anything completely below your waist counts as floor and stays visible
+					local cf, half = part.CFrame, part.Size / 2
+					local halfHeight = math.abs(cf.RightVector.Y) * half.X
+						+ math.abs(cf.UpVector.Y) * half.Y
+						+ math.abs(cf.LookVector.Y) * half.Z
+					local isFloor = cf.Position.Y + halfHeight <= root.Position.Y - 1
+						and not isCharacterPart(part)
+					local far = not isFloor and distanceTo(part, root.Position) > RENDER_DISTANCE
 					if far then
 						part.LocalTransparencyModifier = 1
 						hidden[part] = true
