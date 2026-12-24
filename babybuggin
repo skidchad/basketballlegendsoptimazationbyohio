@@ -269,7 +269,7 @@ connect(RunService.PreRender, function()
 end)
 
 -- RENDER DISTANCE: hide parts farther than this many studs from you
-local RENDER_DISTANCE = 40
+local RENDER_DISTANCE = 250
 
 local function distanceTo(part, position)
 	local point = part.CFrame:PointToObjectSpace(position)
